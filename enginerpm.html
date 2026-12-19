@@ -42,14 +42,15 @@ p.note{font-size:13px;color:var(--mute);margin:16px 0 0}
 </section>
 <canvas id="cv" width="640" height="440"></canvas>
 <div class="row">
-  <label>Cylinders<select id="cyl"><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option></select></label>
-  <label>Min rpm<input type="number" id="mn" value="600" min="300" max="3000" step="100"></label>
-  <label>Max rpm<input type="number" id="mx" value="6500" min="1000" max="9000" step="100"></label>
+  <label>Cylinders<select id="cyl"><option>1</option><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option></select></label>
+  <label>Cycle<select id="st"><option value="1">4-stroke</option><option value="2">2-stroke</option></select></label>
+  <label>Min rpm<input type="number" id="mn" value="600" min="300" max="5000" step="100"></label>
+  <label>Max rpm<input type="number" id="mx" value="10000" min="1000" max="16000" step="100"></label>
   <button id="go">Start listening</button>
 </div>
 <div class="row"><button class="alt" id="hold" disabled>Hold reading</button></div>
 <div id="msg" role="status"></div>
-<p class="note">Place the phone near the engine bay with the engine at a steady speed. Assumes a 4-stroke engine, so firing frequency = rpm × cylinders ÷ 120. Phone microphones roll off below about 30 Hz, so very low idles can read high or low by a whole harmonic. Treat the number as a guess and check it against the tachometer if you can.</p>
+<p class="note">Place the phone near the engine bay with the engine at a steady speed. Firing frequency = rpm × cylinders ÷ 120 for a 4-stroke, or ÷ 60 for a 2-stroke. Phone microphones roll off below about 30 Hz, so very low idles can read high or low by a whole harmonic. Treat the number as a guess and check it against the tachometer if you can.</p>
 </main>
 <script>
 (function(){
@@ -64,7 +65,7 @@ function estimate(db){
   var bw=sr/N,n=db.length,pre=new Float64Array(n+1),i;
   for(i=0;i<n;i++)pre[i+1]=pre[i]+db[i];
   function floorAt(b){var w=Math.max(4,Math.round(b*.25)),lo=Math.max(0,b-w),hi=Math.min(n-1,b+w);return (pre[hi+1]-pre[lo])/(hi-lo+1)}
-  var cyl=+$('cyl').value,mn=+$('mn').value,mx=+$('mx').value;
+  var cyl=+$('cyl').value*(+$('st').value),mn=+$('mn').value,mx=+$('mx').value;
   var fmin=mn*cyl/120,fmax=mx*cyl/120,best=0,bestS=-1,sc=[];
   for(var f=fmin;f<=fmax;f*=1.004){
     var s=0;
@@ -78,6 +79,14 @@ function estimate(db){
     sc.push(s);
     if(s>bestS){bestS=s;best=f}
   }
+  var top=best,topS=bestS,done=false;
+  [4,3,2].forEach(function(d){
+    if(done)return;
+    var t=top/d;if(t<fmin)return;
+    var c=Math.round(Math.log(t/fmin)/Math.log(1.004)),bj=-1,bv=-1;
+    for(var j=Math.max(0,c-4);j<=Math.min(sc.length-1,c+4);j++)if(sc[j]>bv){bv=sc[j];bj=j}
+    if(bj>=0&&bv>=0.75*topS&&bv>0){best=fmin*Math.pow(1.004,bj);bestS=Math.max(topS,bv);done=true;}
+  });
   return {f:best,s:bestS};
 }
 
@@ -111,7 +120,7 @@ function tick(){
   if(r.s>14){hist.push(r.f);if(hist.length>14)hist.shift()}
   var m=hist.length?median(hist):0,cf=0;
   if(m){var near=hist.filter(function(v){return Math.abs(v/m-1)<.03}).length;cf=near/hist.length}
-  var cyl=+$('cyl').value;
+  var cyl=+$('cyl').value*(+$('st').value);
   if(m&&hist.length>=4){
     $('rpm').textContent=Math.round(m*120/cyl/10)*10;
     $('f0').textContent=m.toFixed(1);
@@ -135,7 +144,7 @@ $('go').onclick=function(){
   }).catch(function(){$('msg').textContent='Microphone access was blocked. Allow it in your browser’s site settings, then tap Start listening again.'});
 };
 $('hold').onclick=function(){held=!held;$('hold').textContent=held?'Resume':'Hold reading'};
-['cyl','mn','mx'].forEach(function(id){$(id).onchange=function(){hist=[]}});
+['cyl','st','mn','mx'].forEach(function(id){$(id).onchange=function(){hist=[]}});
 draw(new Float32Array(N/2).fill(-120),0);
 })();
 </script>
