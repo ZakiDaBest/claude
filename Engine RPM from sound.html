@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Engine RPM from sound</title>
+<meta name="claude:search" content="A tool that listens to a running car engine through the phone microphone and estimates its RPM from the sound. It finds the firing frequency and its harmonics in a live spectrum, with a setting for cylinder count. Looks like a dark tachometer with a spectrum plot, similar to a spectrum analyzer app.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f3f1ec;--panel:#e7e4dc;--ink:#1b1f23;--mute:#6a6f74;--line:#c9c5ba;--sig:#0b7f77;--est:#c2410c;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1316;--panel:#171e22;--ink:#e9e6dc;--mute:#8a9399;--line:#2a343a;--sig:#5fd1c4;--est:#ff8a4c}}
+:root[data-theme="dark"]{--bg:#0e1316;--panel:#171e22;--ink:#e9e6dc;--mute:#8a9399;--line:#2a343a;--sig:#5fd1c4;--est:#ff8a4c}
+*{box-sizing:border-box}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 32px}
+h1{font-size:18px;font-weight:600;margin:0 0 14px;letter-spacing:.01em}
+.read{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:18px 16px 14px}
+.rpm{font:700 76px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;color:var(--est);letter-spacing:-.03em}
+.unit{font-size:15px;color:var(--mute);margin-left:8px;font-weight:400;letter-spacing:0}
+.sub{display:flex;gap:18px;color:var(--mute);font-size:14px;margin-top:8px;flex-wrap:wrap}
+.sub b{color:var(--ink);font-weight:600}
+.bar{height:4px;background:var(--line);margin-top:12px;border-radius:2px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--est);transition:width .3s}
+canvas{display:block;width:100%;height:220px;margin-top:14px;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.row{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:end}
+label{font-size:13px;color:var(--mute);display:flex;flex-direction:column;gap:4px}
+select,input[type=number]{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px;width:96px}
+button{font:inherit;font-weight:600;border:0;border-radius:6px;padding:11px 18px;background:var(--est);color:#fff;cursor:pointer;margin-left:auto}
+button.alt{background:var(--panel);color:var(--ink);border:1px solid var(--line);margin-left:0}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--sig);outline-offset:2px}
+p.note{font-size:13px;color:var(--mute);margin:16px 0 0}
+#msg{color:var(--est);font-size:14px;margin-top:10px;min-height:1em}
+</style>
+</head>
+<body>
+<main>
+<h1>Engine RPM from sound</h1>
+<section class="read" aria-live="off">
+  <div><span class="rpm" id="rpm">---</span><span class="unit">rpm</span></div>
+  <div class="sub"><span>Firing frequency <b id="f0">–</b> Hz</span><span>Confidence <b id="conf">–</b></span></div>
+  <div class="bar"><i id="bar"></i></div>
+</section>
+<canvas id="cv" width="640" height="440"></canvas>
+<div class="row">
+  <label>Cylinders<select id="cyl"><option>3</option><option selected>4</option><option>5</option><option>6</option><option>8</option></select></label>
+  <label>Min rpm<input type="number" id="mn" value="600" min="300" max="3000" step="100"></label>
+  <label>Max rpm<input type="number" id="mx" value="6500" min="1000" max="9000" step="100"></label>
+  <button id="go">Start listening</button>
+</div>
+<div class="row"><button class="alt" id="hold" disabled>Hold reading</button></div>
+<div id="msg" role="status"></div>
+<p class="note">Place the phone near the engine bay with the engine at a steady speed. Assumes a 4-stroke engine, so firing frequency = rpm × cylinders ÷ 120. Phone microphones roll off below about 30 Hz, so very low idles can read high or low by a whole harmonic. Treat the number as a guess and check it against the tachometer if you can.</p>
+</main>
+<script>
+(function(){
+var $=function(id){return document.getElementById(id)};
+var ctx,an,stream,buf,running=false,held=false,hist=[],sr=48000,N=32768;
+var cv=$('cv'),g=cv.getContext('2d');
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim()}
+function fx(f,w){var a=Math.log10(10),b=Math.log10(2000);return (Math.log10(Math.max(f,10))-a)/(b-a)*w}
+function dy(d,h){return h-(Math.max(-120,Math.min(-10,d))+120)/110*h}
+
+function estimate(db){
+  var bw=sr/N,n=db.length,pre=new Float64Array(n+1),i;
+  for(i=0;i<n;i++)pre[i+1]=pre[i]+db[i];
+  function floorAt(b){var w=Math.max(4,Math.round(b*.25)),lo=Math.max(0,b-w),hi=Math.min(n-1,b+w);return (pre[hi+1]-pre[lo])/(hi-lo+1)}
+  var cyl=+$('cyl').value,mn=+$('mn').value,mx=+$('mx').value;
+  var fmin=mn*cyl/120,fmax=mx*cyl/120,best=0,bestS=-1,sc=[];
+  for(var f=fmin;f<=fmax;f*=1.004){
+    var s=0;
+    for(var k=1;k<=6;k++){
+      var c=f*k;if(c>1500)break;
+      var lo=Math.floor(c*.985/bw),hi=Math.ceil(c*1.015/bw),pk=-200;
+      for(i=lo;i<=hi&&i<n;i++)if(db[i]>pk)pk=db[i];
+      var v=pk-floorAt(Math.round(c/bw));
+      s+=Math.max(0,Math.min(18,v))*(k===1?0.8:1);
+    }
+    sc.push(s);
+    if(s>bestS){bestS=s;best=f}
+  }
+  return {f:best,s:bestS};
+}
+
+function draw(db,f0){
+  var W=cv.width,H=cv.height;g.clearRect(0,0,W,H);
+  g.font='20px system-ui';g.lineWidth=1;
+  g.strokeStyle=css('--line');g.fillStyle=css('--mute');
+  [10,100,1000].forEach(function(f){var x=fx(f,W);g.beginPath();g.moveTo(x,0);g.lineTo(x,H);g.stroke();g.fillText(f+' Hz',x+4,H-6)});
+  if(f0){
+    g.strokeStyle=css('--est');g.setLineDash([6,6]);
+    for(var k=1;k<=8;k++){var x=fx(f0*k,W);if(x>W)break;g.beginPath();g.moveTo(x,0);g.lineTo(x,H);g.stroke()}
+    g.setLineDash([]);
+  }
+  g.strokeStyle=css('--sig');g.lineWidth=2;g.beginPath();
+  var bw=sr/N,first=true;
+  for(var i=Math.ceil(10/bw);i*bw<2000;i++){
+    var x=fx(i*bw,W),y=dy(db[i],H);
+    if(first){g.moveTo(x,y);first=false}else g.lineTo(x,y);
+  }
+  g.stroke();
+}
+
+function median(a){var b=a.slice().sort(function(x,y){return x-y});return b[b.length>>1]}
+
+function tick(){
+  if(!running)return;
+  requestAnimationFrame(tick);
+  if(held)return;
+  an.getFloatFrequencyData(buf);
+  var r=estimate(buf);
+  if(r.s>14){hist.push(r.f);if(hist.length>14)hist.shift()}
+  var m=hist.length?median(hist):0,cf=0;
+  if(m){var near=hist.filter(function(v){return Math.abs(v/m-1)<.03}).length;cf=near/hist.length}
+  var cyl=+$('cyl').value;
+  if(m&&hist.length>=4){
+    $('rpm').textContent=Math.round(m*120/cyl/10)*10;
+    $('f0').textContent=m.toFixed(1);
+    $('conf').textContent=cf>.75?'High':cf>.5?'Medium':'Low';
+    $('bar').style.width=Math.round(cf*100)+'%';
+  }
+  draw(buf,m);
+}
+
+$('go').onclick=function(){
+  if(running){running=false;stream.getTracks().forEach(function(t){t.stop()});ctx.close();$('go').textContent='Start listening';$('hold').disabled=true;return}
+  $('msg').textContent='';
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){$('msg').textContent='This browser can’t access the microphone here. Open the page in a regular browser tab.';return}
+  navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(function(s){
+    stream=s;ctx=new (window.AudioContext||window.webkitAudioContext)();sr=ctx.sampleRate;
+    an=ctx.createAnalyser();an.fftSize=N;an.smoothingTimeConstant=.85;an.minDecibels=-120;an.maxDecibels=-10;
+    ctx.createMediaStreamSource(s).connect(an);
+    buf=new Float32Array(an.frequencyBinCount);hist=[];running=true;held=false;
+    $('go').textContent='Stop';$('hold').disabled=false;$('hold').textContent='Hold reading';
+    tick();
+  }).catch(function(){$('msg').textContent='Microphone access was blocked. Allow it in your browser’s site settings, then tap Start listening again.'});
+};
+$('hold').onclick=function(){held=!held;$('hold').textContent=held?'Resume':'Hold reading'};
+['cyl','mn','mx'].forEach(function(id){$(id).onchange=function(){hist=[]}});
+draw(new Float32Array(N/2).fill(-120),0);
+})();
+</script>
+</body>
+</html>
